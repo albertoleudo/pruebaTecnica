@@ -1,0 +1,418 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Infra para BTG Fondos: VPC, DocumentDB, ECS Fargate backend + ALB, S3+CloudFront frontend, SecretsManager'
+
+Parameters:
+  VpcCidr:
+    Type: String
+    Default: 10.0.0.0/16
+  PublicSubnetCidr1:
+    Type: String
+    Default: 10.0.1.0/24
+  PublicSubnetCidr2:
+    Type: String
+    Default: 10.0.2.0/24
+  PrivateSubnetCidr1:
+    Type: String
+    Default: 10.0.11.0/24
+  PrivateSubnetCidr2:
+    Type: String
+    Default: 10.0.12.0/24
+  BackendImageUri:
+    Type: String
+    Description: 'URI completo de la imagen Docker en ECR (ej. <acct>.dkr.ecr.<region>.amazonaws.com/btg-fondos-backend:latest)'
+  FrontendS3BucketName:
+    Type: String
+    Default: ''
+    Description: 'Si vacío, CloudFormation creará un bucket; si indicas nombre, el bucket debe existir.'
+  ALBCertificateArn:
+    Type: String
+    Description: 'ARN del certificado ACM para el ALB (región actual).'
+  CloudFrontCertificateArn:
+    Type: String
+    Description: 'ARN ACM en us-east-1 para CloudFront (opcional). Puede dejarse vacío para usar default cloudfront cert.'
+    Default: ''
+  DBUsername:
+    Type: String
+    NoEcho: true
+  DBPasswordSecretName:
+    Type: String
+    Description: 'Nombre (o prefijo) para el SecretsManager secret que contendrá la contraseña. Ej: btg/docdb/credentials'
+    Default: 'btg/docdb/credentials'
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: 'Keypair para EC2 (opcional, si quieres crear bastion).'
+
+Mappings:
+  RegionMap:
+    us-east-1:
+      DocDBEngineVersion: "4.0.0"
+    us-east-2:
+      DocDBEngineVersion: "4.0.0"
+
+Conditions:
+  IsFrontendBucketProvided: !Not [ !Equals [ !Ref FrontendS3BucketName, '' ] ]
+  CreateBucketCondition: !Not [ !Ref IsFrontendBucketProvided ]
+  HasCFCert: !Not [ !Equals [ !Ref CloudFrontCertificateArn, '' ] ]
+
+Resources:
+
+  ### VPC & Subnets ###
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{ Key: Name, Value: btg-vpc }]
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+
+  AttachGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PublicSubnetCidr1
+      MapPublicIpOnLaunch: true
+      Tags: [{ Key: Name, Value: public-subnet-1 }]
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PublicSubnetCidr2
+      MapPublicIpOnLaunch: true
+      Tags: [{ Key: Name, Value: public-subnet-2 }]
+
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PrivateSubnetCidr1
+      MapPublicIpOnLaunch: false
+      Tags: [{ Key: Name, Value: private-subnet-1 }]
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PrivateSubnetCidr2
+      MapPublicIpOnLaunch: false
+      Tags: [{ Key: Name, Value: private-subnet-2 }]
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: AttachGateway
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetRouteTableAssociation1:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnetRouteTableAssociation2:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+  ### Security Groups ###
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ALB security group
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  ECSServiceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ECS tasks SG
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  DocDBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: DocumentDB SG
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 27017
+          ToPort: 27017
+          SourceSecurityGroupId: !Ref ECSServiceSecurityGroup
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  ### Secrets Manager secret for DB password ###
+  DocDBSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Ref DBPasswordSecretName
+      Description: 'DocumentDB credentials for BTG Fondos'
+      SecretString: !Sub |
+        {"username":"${DBUsername}","password":"REPLACE_ME_CHANGE_LATER"}
+
+  ### DocumentDB Subnet Group ###
+  DocDBSubnetGroup:
+    Type: AWS::DocDB::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: btg-docdb-subnet-group
+      DBSubnetGroupDescription: Subnet group for DocumentDB
+      SubnetIds:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+
+  ### DocumentDB Cluster ###
+  DocDBCluster:
+    Type: AWS::DocDB::DBCluster
+    Properties:
+      MasterUsername: !Ref DBUsername
+      MasterUserPassword: !Join ['', ['{{resolve:secretsmanager:', !Ref DocDBSecret, ':SecretString:password}}']]
+      DBClusterIdentifier: btg-docdb-cluster
+      VpcSecurityGroupIds:
+        - !Ref DocDBSecurityGroup
+      DBSubnetGroupName: !Ref DocDBSubnetGroup
+      EngineVersion: '4.0.0'
+      BackupRetentionPeriod: 1
+      PreferredMaintenanceWindow: 'sun:23:00-sun:23:30'
+
+  DocDBInstance1:
+    Type: AWS::DocDB::DBInstance
+    Properties:
+      DBInstanceClass: db.r5.large
+      DBClusterIdentifier: !Ref DocDBCluster
+      DBInstanceIdentifier: btg-docdb-instance-1
+
+  ### ECR repository ###
+  ECRRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: btg-fondos-backend
+
+  ### ECS Cluster ###
+  ECSCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: btg-fondos-cluster
+
+  ### IAM Roles for ECS Task Execution ###
+  ECSExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: btg-ecs-exec-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+
+  ECSTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: btg-ecs-task-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/CloudWatchLogsFullAccess
+        - arn:aws:iam::aws:policy/SecretsManagerReadWrite
+
+  ### Log Group ###
+  ECSLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /ecs/btg-fondos
+      RetentionInDays: 14
+
+  ### Task Definition ###
+  ECSTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: btg-fondos-task
+      Cpu: '1024'
+      Memory: '2048'
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      ExecutionRoleArn: !GetAtt ECSExecutionRole.Arn
+      TaskRoleArn: !GetAtt ECSTaskRole.Arn
+      ContainerDefinitions:
+        - Name: btg-fondos-backend
+          Image: !Ref BackendImageUri
+          PortMappings:
+            - ContainerPort: 8080
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ECSLogGroup
+              awslogs-region: !Ref "AWS::Region"
+              awslogs-stream-prefix: btg
+          Environment:
+            - Name: SPRING_DATA_MONGODB_URI
+              Value: !Sub >-
+                mongodb://${DBUsername}:${{resolve:secretsmanager:${DocDBSecret}:SecretString:password}}@${DocDBCluster.Endpoint.Address}:27017/admin
+          Secrets:
+            - Name: SPRING_DATASOURCE_PASSWORD
+              ValueFrom: !Ref DocDBSecret
+
+  ### ALB ###
+  ALB:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: btg-alb
+      Scheme: internet-facing
+      Subnets:
+        - !Ref PublicSubnet1
+        - !Ref PublicSubnet2
+      SecurityGroups:
+        - !Ref ALBSecurityGroup
+
+  ALBTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: btg-targets
+      VpcId: !Ref VPC
+      Protocol: HTTP
+      Port: 8080
+      TargetType: ip
+      HealthCheckPath: /actuator/health
+      HealthCheckProtocol: HTTP
+
+  ALBListener443:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ALB
+      Port: 443
+      Protocol: HTTPS
+      Certificates:
+        - CertificateArn: !Ref ALBCertificateArn
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref ALBTargetGroup
+
+  ### ECS Service ###
+  ECSService:
+    Type: AWS::ECS::Service
+    DependsOn: ALBListener443
+    Properties:
+      Cluster: !Ref ECSCluster
+      ServiceName: btg-fondos-service
+      LaunchType: FARGATE
+      DesiredCount: 1
+      TaskDefinition: !Ref ECSTaskDefinition
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          Subnets:
+            - !Ref PrivateSubnet1
+            - !Ref PrivateSubnet2
+          SecurityGroups:
+            - !Ref ECSServiceSecurityGroup
+          AssignPublicIp: DISABLED
+      LoadBalancers:
+        - TargetGroupArn: !Ref ALBTargetGroup
+          ContainerName: btg-fondos-backend
+          ContainerPort: 8080
+
+  ### S3 Bucket for frontend ###
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Condition: CreateBucketCondition
+    Properties:
+      BucketName: !If [ IsFrontendBucketProvided, !Ref FrontendS3BucketName, !Sub 'btg-fondos-frontend-${AWS::AccountId}-${AWS::Region}' ]
+      WebsiteConfiguration:
+        IndexDocument: index.html
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: CreateBucketCondition
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontServicePrincipalReadOnly
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:aws:iam::cloudfront:user/CloudFront Origin Access Identity ${CloudFrontOriginAccessIdentity}'
+            Action: 's3:GetObject'
+            Resource: !Sub '${FrontendBucket.Arn}/*'
+
+  CloudFrontOriginAccessIdentity:
+    Type: AWS::CloudFront::CloudFrontOriginAccessIdentity
+    Properties:
+      CloudFrontOriginAccessIdentityConfig:
+        Comment: 'OAI for btg frontend'
+
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Origins:
+          - Id: S3Origin
+            DomainName: !GetAtt FrontendBucket.DomainName
+            S3OriginConfig:
+              OriginAccessIdentity: !Sub 'origin-access-identity/cloudfront/${CloudFrontOriginAccessIdentity}'
+        DefaultRootObject: index.html
+        DefaultCacheBehavior:
+          TargetOriginId: S3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [ GET, HEAD, OPTIONS ]
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+        ViewerCertificate:
+          Fn::If:
+            - HasCFCert
+            - Certificate:
+                AcmCertificateArn: !Ref CloudFrontCertificateArn
+                SslSupportMethod: sni-only
+            - CloudFrontDefaultCertificate: true
+
+Outputs:
+  ALBDNS:
+    Description: 'ALB DNS name (use for backend API)'
+    Value: !GetAtt ALB.DNSName
+  CloudFrontDomain:
+    Description: 'CloudFront domain for frontend'
+    Value: !GetAtt CloudFrontDistribution.DomainName
+  FrontendBucketName:
+    Description: 'Frontend S3 bucket'
+    Value: !Ref FrontendBucket
+  ECSCluster:
+    Value: !Ref ECSCluster
